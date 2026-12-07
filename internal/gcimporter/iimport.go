@@ -214,9 +214,11 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		fileCache:   make([]*token.File, len(fileOffset)),
 		pkgCache:    make(map[uint64]*types.Package),
 
-		declData: declData,
-		pkgIndex: make(map[*types.Package]map[string]uint64),
-		typCache: make(map[uint64]types.Type),
+		declData:            declData,
+		predecl:             predeclared(),
+		pkgIndex:            make(map[*types.Package]map[string]uint64),
+		typCache:            make(map[uint64]types.Type),
+		freshInterfaceCache: make(map[uint64]*types.Interface),
 		// Separate map for typeparams, keyed by their package and unique
 		// name.
 		tparamIndex: make(map[ident]types.Type),
@@ -228,14 +230,12 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 	}
 	defer p.fake.setLines() // set lines for files in fset
 
-	for i, pt := range predeclared() {
-		p.typCache[uint64(i)] = pt
-	}
-
 	// Gather the relevant packages from the manifest.
-	items := make([]GetPackagesItem, r.uint64())
-	uniquePkgPaths := make(map[string]bool)
-	for i := range items {
+	nManifest := int(r.uint64())
+	items := make([]GetPackagesItem, 0, nManifest)
+	uniquePkgPaths := make(map[string]bool, nManifest)
+	sawUnsafeImport := false
+	for i := range nManifest {
 		pkgPathOff := r.uint64()
 		pkgPath := p.stringAt(pkgPathOff)
 		pkgName := p.stringAt(r.uint64())
@@ -244,26 +244,39 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		if pkgPath == "" {
 			pkgPath = path
 		}
-		items[i].Name = pkgName
-		items[i].Path = pkgPath
-		items[i].pathOffset = pkgPathOff
 
 		// Read index for package.
 		nameIndex := make(map[string]uint64)
 		nSyms := r.uint64()
 		// In shallow mode, only the current package (i=0) has an index.
 		assert(!(shallow && i > 0 && nSyms != 0))
+		if pkgPath == "unsafe" {
+			if i == 0 {
+				errorf("cannot import predeclared package %q", pkgPath)
+			}
+			if nSyms != 0 {
+				errorf("unexpected declarations in predeclared package %q", pkgPath)
+			}
+			sawUnsafeImport = true
+			uniquePkgPaths[pkgPath] = true
+			continue
+		}
 		for ; nSyms > 0; nSyms-- {
 			name := p.stringAt(r.uint64())
 			nameIndex[name] = r.uint64()
 		}
 
-		items[i].nameIndex = nameIndex
+		items = append(items, GetPackagesItem{
+			Name:       pkgName,
+			Path:       pkgPath,
+			pathOffset: pkgPathOff,
+			nameIndex:  nameIndex,
+		})
 
 		uniquePkgPaths[pkgPath] = true
 	}
 	// Debugging #63822; hypothesis: there are duplicate PkgPaths.
-	if len(uniquePkgPaths) != len(items) {
+	if len(uniquePkgPaths) != nManifest && reportf != nil {
 		reportf("found duplicate PkgPaths while reading export data manifest: %v", items)
 	}
 
@@ -279,6 +292,8 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 		pkg := item.Pkg
 		if pkg == nil {
 			errorf("internal error: getPackages returned nil package for %q", item.Path)
+		} else if pkg == types.Unsafe {
+			errorf("internal error: getPackages returned types.Unsafe for %q", item.Path)
 		} else if pkg.Path() != item.Path {
 			errorf("internal error: getPackages returned wrong path %q, want %q", pkg.Path(), item.Path)
 		} else if pkg.Name() != item.Name {
@@ -297,6 +312,9 @@ func iimportCommon(fset *token.FileSet, getPackages GetPackagesFunc, data []byte
 
 	// record all referenced packages as imports
 	list := slices.Clone(pkgList[1:])
+	if sawUnsafeImport {
+		list = append(list, types.Unsafe)
+	}
 	sort.Sort(byPath(list))
 	pkgs[0].SetImports(list)
 
@@ -360,10 +378,12 @@ type iimporter struct {
 	fileCache   []*token.File // memoized decoding of file encoded as i
 	pkgCache    map[uint64]*types.Package
 
-	declData    []byte
-	pkgIndex    map[*types.Package]map[string]uint64
-	typCache    map[uint64]types.Type
-	tparamIndex map[ident]types.Type
+	declData            []byte
+	predecl             []types.Type
+	pkgIndex            map[*types.Package]map[string]uint64
+	typCache            map[uint64]types.Type
+	freshInterfaceCache map[uint64]*types.Interface
+	tparamIndex         map[ident]types.Type
 
 	fake          fakeFileSet
 	interfaceList []*types.Interface
@@ -491,22 +511,56 @@ func (p *iimporter) pkgAt(off uint64) *types.Package {
 }
 
 func (p *iimporter) typAt(off uint64, base *types.Named) types.Type {
+	if off < predeclReserved {
+		if int(off) >= len(p.predecl) {
+			errorf("predeclared type missing from cache: %v", off)
+		}
+		return p.predecl[off]
+	}
+
 	if t, ok := p.typCache[off]; ok && canReuse(base, t) {
 		return t
 	}
 
-	if off < predeclReserved {
-		errorf("predeclared type missing from cache: %v", off)
-	}
-
 	r := &importReader{p: p}
 	r.declReader.Reset(p.declData[off-predeclReserved:])
-	t := r.doType(base)
+	k := r.kind()
+	if k == interfaceType {
+		iface := r.interfaceType(base)
+		if canReuse(base, iface) {
+			p.typCache[off] = iface
+			p.freshInterfaceCache[off] = iface
+		}
+		return iface
+	}
+	t := r.doType(k, base)
 
 	if canReuse(base, t) {
 		p.typCache[off] = t
 	}
 	return t
+}
+
+func (p *iimporter) implicitInterfaceAt(off uint64) *types.Interface {
+	if off < predeclReserved {
+		errorf("predeclared constraint cannot be marked implicit: %v", off)
+	}
+	if iface, ok := p.freshInterfaceCache[off]; ok {
+		return iface
+	}
+	if _, ok := p.typCache[off]; ok {
+		errorf("non-interface constraint marked implicit")
+	}
+
+	r := &importReader{p: p}
+	r.declReader.Reset(p.declData[off-predeclReserved:])
+	if k := r.kind(); k != interfaceType {
+		errorf("non-interface constraint marked implicit")
+	}
+	iface := r.interfaceType(nil)
+	p.typCache[off] = iface
+	p.freshInterfaceCache[off] = iface
+	return iface
 }
 
 // canReuse reports whether the type rhs on the RHS of the declaration for def
@@ -552,12 +606,12 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 		obj := types.NewTypeName(pos, pkg, name, nil)
 		types.NewAlias(obj, r.typ()).SetTypeParams(tparams)
 		markBlack(obj) // workaround for golang/go#69912
-		r.declare(obj)
+		r.declare(pkg, obj)
 
 	case constTag:
 		typ, val := r.value()
 
-		r.declare(types.NewConst(pos, pkg, name, typ, val))
+		r.declare(pkg, types.NewConst(pos, pkg, name, typ, val))
 
 	case funcTag, genericFuncTag:
 		var tparams []*types.TypeParam
@@ -565,7 +619,7 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 			tparams = r.tparamList()
 		}
 		sig := r.signature(pkg, nil, nil, tparams)
-		r.declare(types.NewFunc(pos, pkg, name, sig))
+		r.declare(pkg, types.NewFunc(pos, pkg, name, sig))
 
 	case typeTag, genericTypeTag:
 		// Types can be recursive. We need to setup a stub
@@ -577,7 +631,7 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 
 		// Declare obj before calling r.tparamList, so the new type name is recognized
 		// if used in the constraint of one of its own typeparams (see #48280).
-		r.declare(obj)
+		r.declare(pkg, obj)
 		if tag == genericTypeTag {
 			tparams := r.tparamList()
 			named.SetTypeParams(tparams)
@@ -637,13 +691,13 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 		if r.p.version >= iexportVersionGo1_18 {
 			implicit = r.bool()
 		}
-		constraint := r.typ()
+		var constraint types.Type
 		if implicit {
-			iface, _ := types.Unalias(constraint).(*types.Interface)
-			if iface == nil {
-				errorf("non-interface constraint marked implicit")
-			}
+			iface := r.p.implicitInterfaceAt(r.uint64())
 			iface.MarkImplicit()
+			constraint = iface
+		} else {
+			constraint = r.typ()
 		}
 		// The constraint type may not be complete, if we
 		// are in the middle of a type recursion involving type
@@ -656,15 +710,19 @@ func (r *importReader) obj(pkg *types.Package, name string) {
 
 		v := types.NewVar(pos, pkg, name, typ)
 		v.SetKind(types.PackageVar)
-		r.declare(v)
+		r.declare(pkg, v)
 
 	default:
 		errorf("unexpected tag: %v", tag)
 	}
 }
 
-func (r *importReader) declare(obj types.Object) {
-	obj.Pkg().Scope().Insert(obj)
+func (r *importReader) declare(pkg *types.Package, obj types.Object) {
+	if pkg == nil {
+		errorf("cannot declare %q in nil package", obj.Name())
+		panic("unreachable")
+	}
+	pkg.Scope().Insert(obj)
 }
 
 func (r *importReader) value() (typ types.Type, val constant.Value) {
@@ -893,8 +951,54 @@ func isInterface(t types.Type) bool {
 func (r *importReader) pkg() *types.Package { return r.p.pkgAt(r.uint64()) }
 func (r *importReader) string() string      { return r.p.stringAt(r.uint64()) }
 
-func (r *importReader) doType(base *types.Named) (res types.Type) {
-	k := r.kind()
+func (r *importReader) interfaceType(base *types.Named) (res *types.Interface) {
+	if debug {
+		r.p.trace("importing type %d (base: %v)", interfaceType, base)
+		r.p.indent++
+		defer func() {
+			r.p.indent--
+			r.p.trace("=> %s", res)
+		}()
+	}
+	methodPkg := r.pkg() // qualifies methods and their param/result vars
+
+	embeddeds := make([]types.Type, r.uint64())
+	for i := range embeddeds {
+		_ = r.pos()
+		embeddeds[i] = r.typ()
+	}
+
+	methods := make([]*types.Func, r.uint64())
+	for i := range methods {
+		var method *types.Func
+		if r.p.shallow {
+			method, _ = r.objectPathObject().(*types.Func)
+		}
+
+		mpos := r.pos()
+		mname := r.ident()
+
+		// TODO(mdempsky): Matches bimport.go, but I
+		// don't agree with this.
+		var recv *types.Var
+		if base != nil {
+			recv = types.NewVar(token.NoPos, methodPkg, "", base)
+			recv.SetKind(types.RecvVar)
+		}
+		msig := r.signature(methodPkg, recv, nil, nil)
+
+		if method == nil {
+			method = types.NewFunc(mpos, methodPkg, mname, msig)
+		}
+		methods[i] = method
+	}
+
+	typ := types.NewInterfaceType(methods, embeddeds)
+	r.p.interfaceList = append(r.p.interfaceList, typ)
+	return typ
+}
+
+func (r *importReader) doType(k itag, base *types.Named) (res types.Type) {
 	if debug {
 		r.p.trace("importing type %d (base: %v)", k, base)
 		r.p.indent++
@@ -961,42 +1065,7 @@ func (r *importReader) doType(base *types.Named) (res types.Type) {
 		return types.NewStruct(fields, tags)
 
 	case interfaceType:
-		methodPkg := r.pkg() // qualifies methods and their param/result vars
-
-		embeddeds := make([]types.Type, r.uint64())
-		for i := range embeddeds {
-			_ = r.pos()
-			embeddeds[i] = r.typ()
-		}
-
-		methods := make([]*types.Func, r.uint64())
-		for i := range methods {
-			var method *types.Func
-			if r.p.shallow {
-				method, _ = r.objectPathObject().(*types.Func)
-			}
-
-			mpos := r.pos()
-			mname := r.ident()
-
-			// TODO(mdempsky): Matches bimport.go, but I
-			// don't agree with this.
-			var recv *types.Var
-			if base != nil {
-				recv = types.NewVar(token.NoPos, methodPkg, "", base)
-				recv.SetKind(types.RecvVar)
-			}
-			msig := r.signature(methodPkg, recv, nil, nil)
-
-			if method == nil {
-				method = types.NewFunc(mpos, methodPkg, mname, msig)
-			}
-			methods[i] = method
-		}
-
-		typ := types.NewInterfaceType(methods, embeddeds)
-		r.p.interfaceList = append(r.p.interfaceList, typ)
-		return typ
+		return r.interfaceType(base)
 
 	case typeParamType:
 		if r.p.version < iexportVersionGenerics {

@@ -1559,7 +1559,9 @@ func (ld *loader) loadFromExportData(lpkg *loaderPackage) error {
 			lpkg := ld.pkgs[p.ID]
 			if !seen[lpkg] {
 				seen[lpkg] = true
-				view[lpkg.PkgPath] = lpkg.Types
+				if tpkg := lpkg.Types; tpkg != nil && tpkg != types.Unsafe {
+					view[lpkg.PkgPath] = tpkg
+				}
 				visit(lpkg.Imports)
 			}
 		}

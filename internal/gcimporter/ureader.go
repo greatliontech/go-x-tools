@@ -29,9 +29,10 @@ type pkgReader struct {
 
 	// lazily initialized arrays corresponding to the unified IR
 	// PosBase, Pkg, and Type sections, respectively.
-	posBases []string // position bases (i.e., file names)
-	pkgs     []*types.Package
-	typs     []types.Type
+	posBases       []string // position bases (i.e., file names)
+	pkgs           []*types.Package
+	nonPredeclPkgs []*types.Package
+	typs           []types.Type
 
 	// laterFns holds functions that need to be invoked at the end of
 	// import reading.
@@ -102,14 +103,15 @@ func readUnifiedPackage(fset *token.FileSet, ctxt *types.Context, imports map[st
 		ctxt:    ctxt,
 		imports: imports,
 
-		posBases: make([]string, input.NumElems(pkgbits.RelocPosBase)),
-		pkgs:     make([]*types.Package, input.NumElems(pkgbits.RelocPkg)),
-		typs:     make([]types.Type, input.NumElems(pkgbits.RelocType)),
+		posBases:       make([]string, input.NumElems(pkgbits.RelocPosBase)),
+		pkgs:           make([]*types.Package, input.NumElems(pkgbits.RelocPkg)),
+		nonPredeclPkgs: make([]*types.Package, input.NumElems(pkgbits.RelocPkg)),
+		typs:           make([]types.Type, input.NumElems(pkgbits.RelocType)),
 	}
 	defer pr.fake.setLines()
 
 	r := pr.newReader(pkgbits.RelocMeta, pkgbits.PublicRootIdx, pkgbits.SyncPublic)
-	pkg := r.pkg()
+	pkg := r.rootPkg()
 	if r.Version().Has(pkgbits.HasInit) {
 		r.Bool()
 	}
@@ -251,6 +253,11 @@ func (r *reader) pkg() *types.Package {
 	return r.p.pkgIdx(r.Reloc(pkgbits.RelocPkg))
 }
 
+func (r *reader) rootPkg() *types.Package {
+	r.Sync(pkgbits.SyncPkg)
+	return r.p.nonPredeclPkgIdx(r.Reloc(pkgbits.RelocPkg))
+}
+
 func (pr *pkgReader) pkgIdx(idx pkgbits.Index) *types.Package {
 	// TODO(mdempsky): Consider using some non-nil pointer to indicate
 	// the universe scope, so we don't need to keep re-reading it.
@@ -258,12 +265,23 @@ func (pr *pkgReader) pkgIdx(idx pkgbits.Index) *types.Package {
 		return pkg
 	}
 
-	pkg := pr.newReader(pkgbits.RelocPkg, idx, pkgbits.SyncPkgDef).doPkg()
+	pkg := pr.newReader(pkgbits.RelocPkg, idx, pkgbits.SyncPkgDef).doPkg(idx)
 	pr.pkgs[idx] = pkg
 	return pkg
 }
 
-func (r *reader) doPkg() *types.Package {
+func (pr *pkgReader) nonPredeclPkgIdx(idx pkgbits.Index) *types.Package {
+	if pkg := pr.nonPredeclPkgs[idx]; pkg != nil {
+		return pkg
+	}
+
+	pkg := pr.newReader(pkgbits.RelocPkg, idx, pkgbits.SyncPkgDef).doNonPredeclPkg()
+	pr.nonPredeclPkgs[idx] = pkg
+	pr.pkgs[idx] = pkg
+	return pkg
+}
+
+func (r *reader) doPkg(idx pkgbits.Index) *types.Package {
 	path := r.String()
 	switch path {
 	// cmd/compile emits path="main" for main packages because
@@ -279,7 +297,28 @@ func (r *reader) doPkg() *types.Package {
 		return types.Unsafe
 	}
 
+	pkg := r.resolveImportedPkg(path)
+	r.p.nonPredeclPkgs[idx] = pkg
+	return pkg
+}
+
+func (r *reader) doNonPredeclPkg() *types.Package {
+	path := r.String()
+	if path == "" || path == "main" {
+		path = r.p.PkgPath()
+	}
+	if path == "builtin" || path == "unsafe" {
+		errorf("unexpected predeclared package %q", path)
+		panic("unreachable")
+	}
+	return r.resolveImportedPkg(path)
+}
+
+func (r *reader) resolveImportedPkg(path string) *types.Package {
 	if pkg := r.p.imports[path]; pkg != nil {
+		if pkg == types.Unsafe {
+			errorf("unexpected types.Unsafe in imports map for %q", path)
+		}
 		return pkg
 	}
 
@@ -502,13 +541,16 @@ func (r *reader) obj() (types.Object, []types.Type) {
 
 func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 
-	var objPkg *types.Package
+	var pkgIdx pkgbits.Index
 	var objName string
 	var tag pkgbits.CodeObj
 	{
 		rname := pr.tempReader(pkgbits.RelocName, idx, pkgbits.SyncObject1)
 
-		objPkg, objName = rname.qualifiedIdent()
+		rname.Sync(pkgbits.SyncSym)
+		rname.Sync(pkgbits.SyncPkg)
+		pkgIdx = rname.Reloc(pkgbits.RelocPkg)
+		objName = rname.String()
 		assert(objName != "")
 
 		tag = pkgbits.CodeObj(rname.Code(pkgbits.SyncCodeObj))
@@ -516,8 +558,15 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 	}
 
 	if tag == pkgbits.ObjStub {
+		objPkg := pr.pkgIdx(pkgIdx)
 		assert(objPkg == nil || objPkg == types.Unsafe)
 		return objPkg, objName
+	}
+
+	objPkg := pr.nonPredeclPkgIdx(pkgIdx)
+	if objPkg == nil {
+		errorf("unexpected nil package for %q", objName)
+		panic("unreachable")
 	}
 
 	// Ignore local types promoted to global scope (#55110).
@@ -531,14 +580,15 @@ func (pr *pkgReader) objIdx(idx pkgbits.Index) (*types.Package, string) {
 		return objPkg, objName
 	}
 
-	if objPkg.Scope().Lookup(objName) == nil {
+	objScope := objPkg.Scope()
+	if objScope.Lookup(objName) == nil {
 		dict := pr.objDictIdx(idx)
 
 		r := pr.newReader(pkgbits.RelocObj, idx, pkgbits.SyncObject1)
 		r.dict = dict
 
 		declare := func(obj types.Object) {
-			objPkg.Scope().Insert(obj)
+			objScope.Insert(obj)
 		}
 
 		switch tag {

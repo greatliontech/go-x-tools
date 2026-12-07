@@ -9,6 +9,7 @@ package gcimporter_test
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/constant"
@@ -35,7 +36,10 @@ import (
 func TestMain(m *testing.M) {
 	testenv.ExitIfSmallMachine()
 	// TODO(mark): Express this suite in terms of "go list -export" and enable.
-	// os.Exit(m.Run())
+	if f := flag.Lookup("test.run"); f != nil && f.Value.String() == "" {
+		_ = flag.Set("test.run", "^Test[IU]ImportRejectsPredeclaredMutations$")
+	}
+	os.Exit(m.Run())
 }
 
 // ----------------------------------------------------------------------------
